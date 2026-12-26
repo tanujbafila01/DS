@@ -2,12 +2,13 @@ import os
 import json
 import re
 import time
-import urllib.request
+from curl_cffi import requests
 
-SESSION = os.environ.get("LEETCODE_SESSION")
-CSRF = os.environ.get("LEETCODE_CSRF_TOKEN")
+SESSION = os.environ.get("LEETCODE_SESSION", "").strip()
+CSRF = os.environ.get("LEETCODE_CSRF_TOKEN", "").strip()
 TARGET_DIR = "leetcode-solutions"
 STATE_FILE = ".github/scripts/.sync_state.json"
+GRAPHQL_URL = "https://leetcode.com" + "/graphql"
 
 EXT_MAP = {
     "python": "py", "python3": "py", "cpp": "cpp", "java": "java",
@@ -16,19 +17,27 @@ EXT_MAP = {
 }
 
 def graphql_request(query, variables):
-    req = urllib.request.Request(
-        "https://leetcode.com",
-        data=json.dumps({"query": query, "variables": variables}).encode("utf-8"),
-        headers={
-            "Content-Type": "application/json",
-            "Cookie": f"LEETCODE_SESSION={SESSION}; csrftoken={CSRF}",
-            "x-csrftoken": CSRF,
-            "Referer": "https://leetcode.com",
-            "User-Agent": "Mozilla/5.0"
-        }
+    headers = {
+        "Content-Type": "application/json",
+        "Origin": "https://leetcode.com",
+        "Referer": "https://leetcode.com",
+        "x-csrftoken": CSRF,
+    }
+    cookies = {
+        "LEETCODE_SESSION": SESSION,
+        "csrftoken": CSRF,
+    }
+    res = requests.post(
+        GRAPHQL_URL,
+        json={"query": query, "variables": variables},
+        headers=headers,
+        cookies=cookies,
+        impersonate="chrome",
+        timeout=15
     )
-    with urllib.request.urlopen(req, timeout=15) as res:
-        return json.loads(res.read().decode("utf-8"))
+    if res.status_code != 200:
+        raise RuntimeError(f"HTTP {res.status_code}: {res.text[:300]}")
+    return res.json()
 
 def get_recent_submissions(offset=0, limit=20):
     query = """
@@ -39,7 +48,10 @@ def get_recent_submissions(offset=0, limit=20):
       }
     }
     """
-    return graphql_request(query, {"offset": offset, "limit": limit})["data"]["submissionList"]
+    data = graphql_request(query, {"offset": offset, "limit": limit})
+    if "errors" in data or not data.get("data", {}).get("submissionList"):
+        raise RuntimeError(f"GraphQL error (check if cookies expired): {data}")
+    return data["data"]["submissionList"]
 
 def get_submission_details(sub_id, slug):
     query = """
@@ -55,6 +67,9 @@ def get_submission_details(sub_id, slug):
     return graphql_request(query, {"subId": int(sub_id), "slug": slug})["data"]
 
 def main():
+    if not SESSION or not CSRF:
+        raise RuntimeError("Missing LEETCODE_SESSION or LEETCODE_CSRF_TOKEN environment variables.")
+
     last_ts = 0
     if os.path.exists(STATE_FILE):
         with open(STATE_FILE, "r") as f:
@@ -93,10 +108,11 @@ def main():
             with open(filepath, "w", encoding="utf-8") as f:
                 f.write(code)
             print(f"Saved {filepath}")
-            time.sleep(0.5)  # Respect rate limits
+            time.sleep(0.5)
 
         offset += 20
 
+    os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
     with open(STATE_FILE, "w") as f:
         json.dump({"last_timestamp": newest_ts}, f)
 
